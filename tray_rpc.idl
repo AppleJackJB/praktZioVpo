@@ -1,0 +1,9 @@
+[
+    uuid(3e8b5f2a-9c1d-4e6a-b7f0-1d2e3f4a5b6c),
+    version(1.0),
+    pointer_default(unique)
+]
+interface ZsoTrayStop
+{
+    void TrayRpcStop();
+}

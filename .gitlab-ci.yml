@@ -14,7 +14,8 @@ build:win32:
   artifacts:
     name: TrayWin32-Win32-Release
     paths:
-      - Release/TrayWin32.exe
+      - bin/Win32/Release/TrayWin32.exe
+      - bin/Win32/Release/TrayWin32Svc.exe
     expire_in: 1 week
 
 build:x64:
@@ -30,5 +31,6 @@ build:x64:
   artifacts:
     name: TrayWin32-x64-Release
     paths:
-      - x64/Release/TrayWin32.exe
+      - bin/x64/Release/TrayWin32.exe
+      - bin/x64/Release/TrayWin32Svc.exe
     expire_in: 1 week

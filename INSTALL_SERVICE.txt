@@ -1,0 +1,18 @@
+Установка службы ZsoTraySvc (от администратора)
+
+1. Соберите решение (Release|Win32). Исполняемые файлы: bin\Win32\Release\TrayWin32.exe и TrayWin32Svc.exe — в одной папке.
+
+2. Создание и запуск:
+
+sc create ZsoTraySvc binPath= "ПОЛНЫЙ_ПУТЬ\bin\Win32\Release\TrayWin32Svc.exe" start= demand DisplayName= "ZSO Tray Service" obj= LocalSystem
+
+sc start ZsoTraySvc
+
+3. Остановка SCM (Stop/Shutdown) служба не принимает — только через пункт «Выход» в приложении (RPC) или остановка вручную из отладчика.
+
+4. Удаление:
+
+sc stop ZsoTraySvc
+sc delete ZsoTraySvc
+
+Примечание: WTSQueryUserToken и запуск UI в сессиях пользователей требуют учётной записи службы с достаточными правами (обычно LocalSystem).

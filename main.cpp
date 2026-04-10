@@ -1,9 +1,14 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #include "resource.h"
+#include "zso_shared.h"
 
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
+
+void ZsoStopServiceViaRpc();
 
 namespace {
 
@@ -17,6 +22,97 @@ HANDLE g_hMutex = nullptr;
 bool g_startHidden = false;
 
 NOTIFYICONDATAW g_nid{};
+
+DWORD GetParentProcessId() {
+    const DWORD self = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (!Process32FirstW(snap, &pe)) {
+        CloseHandle(snap);
+        return 0;
+    }
+    do {
+        if (pe.th32ProcessID == self) {
+            const DWORD parent = pe.th32ParentProcessID;
+            CloseHandle(snap);
+            return parent;
+        }
+    } while (Process32NextW(snap, &pe));
+    CloseHandle(snap);
+    return 0;
+}
+
+DWORD GetTrayServiceProcessId() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        return 0;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, ZSO_SERVICE_NAME, SERVICE_QUERY_STATUS);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return 0;
+    }
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD need = 0;
+    if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp),
+                              &need)) {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return 0;
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ssp.dwProcessId;
+}
+
+// Если служба остановлена — запускаем, ждём Running и выходим (п.1). Иначе продолжаем.
+void TryStartServiceAndExitIfWasStopped() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        return;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, ZSO_SERVICE_NAME, SERVICE_START | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return;
+    }
+    SERVICE_STATUS ss{};
+    if (!QueryServiceStatus(svc, &ss)) {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return;
+    }
+    if (ss.dwCurrentState == SERVICE_STOPPED) {
+        StartServiceW(svc, 0, nullptr);
+        for (int i = 0; i < 120; ++i) {
+            Sleep(500);
+            if (!QueryServiceStatus(svc, &ss)) {
+                break;
+            }
+            if (ss.dwCurrentState == SERVICE_RUNNING) {
+                break;
+            }
+        }
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        ExitProcess(0);
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+}
+
+// П.2: родитель — только процесс службы.
+void ExitIfParentIsNotService() {
+    const DWORD svcPid = GetTrayServiceProcessId();
+    const DWORD parentPid = GetParentProcessId();
+    if (!svcPid || !parentPid || parentPid != svcPid) {
+        ExitProcess(0);
+    }
+}
 
 bool ParseCommandLine(int showCmd) {
     int argc = 0;
@@ -62,30 +158,8 @@ void ShowMainWindow() {
     SetForegroundWindow(g_hwnd);
 }
 
-void RequestExit() {
-    RemoveTrayIcon();
-    if (g_hwnd) {
-        DestroyWindow(g_hwnd);
-    } else {
-        PostQuitMessage(0);
-    }
-}
-
-void ShowTrayContextMenu(HWND hwnd) {
-    HMENU hMenu = CreatePopupMenu();
-    if (!hMenu) {
-        return;
-    }
-    AppendMenuW(hMenu, MF_STRING, ID_TRAY_OPEN, L"Открыть");
-    AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"Выход");
-
-    POINT pt{};
-    GetCursorPos(&pt);
-
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(hMenu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd,
-                   nullptr);
-    DestroyMenu(hMenu);
+void StopServiceFromUi() {
+    ZsoStopServiceViaRpc();
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -102,14 +176,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (lParam == WM_LBUTTONUP) {
             ShowMainWindow();
         } else if (lParam == WM_RBUTTONUP) {
-            ShowTrayContextMenu(hwnd);
+            HMENU hMenu = CreatePopupMenu();
+            if (hMenu) {
+                AppendMenuW(hMenu, MF_STRING, ID_TRAY_OPEN, L"Открыть");
+                AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"Выход");
+                POINT pt{};
+                GetCursorPos(&pt);
+                SetForegroundWindow(hwnd);
+                TrackPopupMenu(hMenu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0,
+                               hwnd, nullptr);
+                DestroyMenu(hMenu);
+            }
         }
         return 0;
 
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
         if (id == IDM_FILE_EXIT || id == ID_TRAY_EXIT) {
-            RequestExit();
+            StopServiceFromUi();
         } else if (id == ID_TRAY_OPEN) {
             ShowMainWindow();
         }
@@ -138,6 +222,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ int nCmdShow) {
+    TryStartServiceAndExitIfWasStopped();
+    ExitIfParentIsNotService();
+
     g_hMutex = CreateMutexW(nullptr, TRUE, kMutexName);
     if (!g_hMutex) {
         return 0;
