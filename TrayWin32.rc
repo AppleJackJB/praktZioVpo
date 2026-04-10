@@ -1,0 +1,12 @@
+#pragma code_page(65001)
+
+#include "resource.h"
+#include <windows.h>
+
+IDR_MAINMENU MENU
+BEGIN
+    POPUP "&Файл"
+    BEGIN
+        MENUITEM "Выход", IDM_FILE_EXIT
+    END
+END
