@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <string>
+#include <ctime>
 
 #include "resource.h"
 #include "zso_shared.h"
@@ -9,6 +11,12 @@
 #pragma comment(lib, "advapi32.lib")
 
 void ZsoStopServiceViaRpc();
+int ZsoRpcGetCurrentUser(bool* isAuthenticated, std::wstring* username);
+int ZsoRpcLogin(const std::wstring& username, const std::wstring& password);
+int ZsoRpcLogout();
+int ZsoRpcGetLicenseStatus(bool* hasLicense, long long* expiresUnixSeconds);
+int ZsoRpcActivate(const std::wstring& activationCode, bool* hasLicense, long long* expiresUnixSeconds);
+int ZsoRpcGetAntivirusAvailability(bool* isAvailable);
 
 namespace {
 
@@ -22,6 +30,104 @@ HANDLE g_hMutex = nullptr;
 bool g_startHidden = false;
 
 NOTIFYICONDATAW g_nid{};
+constexpr UINT_PTR kPollTimerId = 1;
+
+enum {
+    IDC_LOGIN_USER = 1001,
+    IDC_LOGIN_PASS,
+    IDC_LOGIN_BTN,
+    IDC_ACT_CODE,
+    IDC_ACT_BTN,
+    IDC_LOGOUT_BTN,
+    IDC_SCAN_BTN,
+    IDC_STATUS
+};
+
+HWND g_loginUser = nullptr;
+HWND g_loginPass = nullptr;
+HWND g_loginBtn = nullptr;
+HWND g_actCode = nullptr;
+HWND g_actBtn = nullptr;
+HWND g_logoutBtn = nullptr;
+HWND g_scanBtn = nullptr;
+HWND g_status = nullptr;
+bool g_authed = false;
+bool g_hasLicense = false;
+std::wstring g_username;
+long long g_exp = 0;
+
+std::wstring FormatTime(long long unixSec) {
+    if (unixSec <= 0) return L"";
+    std::time_t t = static_cast<time_t>(unixSec);
+    std::tm tmv{};
+    localtime_s(&tmv, &t);
+    wchar_t buf[64]{};
+    wcsftime(buf, _countof(buf), L"%d.%m.%Y %H:%M", &tmv);
+    return buf;
+}
+
+void SetUiState() {
+    if (!g_hwnd) return;
+    ShowWindow(g_loginUser, g_authed ? SW_HIDE : SW_SHOW);
+    ShowWindow(g_loginPass, g_authed ? SW_HIDE : SW_SHOW);
+    ShowWindow(g_loginBtn, g_authed ? SW_HIDE : SW_SHOW);
+    ShowWindow(g_logoutBtn, g_authed ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_actCode, (g_authed && !g_hasLicense) ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_actBtn, (g_authed && !g_hasLicense) ? SW_SHOW : SW_HIDE);
+    EnableWindow(g_scanBtn, g_authed && g_hasLicense);
+
+    std::wstring text;
+    if (!g_authed) {
+        text = L"Не выполнен вход. Антивирус заблокирован.";
+    } else if (!g_hasLicense) {
+        text = L"Пользователь: " + g_username + L". Нет лицензии, введите код активации.";
+    } else {
+        text = L"Пользователь: " + g_username + L". Лицензия до: " + FormatTime(g_exp);
+    }
+    SetWindowTextW(g_status, text.c_str());
+}
+
+void RefreshStateFromService(bool showErrors) {
+    bool authed = false;
+    std::wstring user;
+    const int userRc = ZsoRpcGetCurrentUser(&authed, &user);
+    if (userRc != ZSO_RPC_OK || !authed) {
+        g_authed = false;
+        g_hasLicense = false;
+        g_username.clear();
+        g_exp = 0;
+        SetUiState();
+        return;
+    }
+    g_authed = true;
+    g_username = user;
+    bool hasLicense = false;
+    long long exp = 0;
+    const int licRc = ZsoRpcGetLicenseStatus(&hasLicense, &exp);
+    if (licRc == ZSO_RPC_OK) {
+        g_hasLicense = hasLicense;
+        g_exp = exp;
+    } else {
+        g_hasLicense = false;
+        g_exp = 0;
+        if (showErrors && licRc != ZSO_RPC_E_LICENSE_REQUIRED) {
+            MessageBoxW(g_hwnd, L"Не удалось получить статус лицензии.", L"Ошибка", MB_ICONERROR);
+        }
+    }
+    SetUiState();
+}
+
+std::wstring GetCtrlText(HWND h) {
+    const int len = GetWindowTextLengthW(h);
+    std::wstring s(len + 1, L'\0');
+    if (len > 0) {
+        GetWindowTextW(h, &s[0], len + 1);
+        s.resize(len);
+    } else {
+        s.clear();
+    }
+    return s;
+}
 
 DWORD GetParentProcessId() {
     const DWORD self = GetCurrentProcessId();
@@ -69,7 +175,6 @@ DWORD GetTrayServiceProcessId() {
     return ssp.dwProcessId;
 }
 
-// Если служба остановлена — запускаем, ждём Running и выходим (п.1). Иначе продолжаем.
 void TryStartServiceAndExitIfWasStopped() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
@@ -105,7 +210,6 @@ void TryStartServiceAndExitIfWasStopped() {
     CloseServiceHandle(scm);
 }
 
-// П.2: родитель — только процесс службы.
 void ExitIfParentIsNotService() {
     const DWORD svcPid = GetTrayServiceProcessId();
     const DWORD parentPid = GetParentProcessId();
@@ -170,6 +274,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             MessageBoxW(hwnd, L"Не удалось добавить иконку в область уведомлений.", L"Ошибка",
                         MB_ICONERROR);
         }
+        g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 20, 20, 430, 30, hwnd,
+                                 (HMENU)IDC_STATUS, nullptr, nullptr);
+        g_loginUser = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                      20, 70, 220, 24, hwnd, (HMENU)IDC_LOGIN_USER, nullptr, nullptr);
+        g_loginPass = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL,
+                                      20, 100, 220, 24, hwnd, (HMENU)IDC_LOGIN_PASS, nullptr, nullptr);
+        g_loginBtn = CreateWindowW(L"BUTTON", L"Войти", WS_CHILD | WS_VISIBLE, 250, 85, 90, 30, hwnd,
+                                   (HMENU)IDC_LOGIN_BTN, nullptr, nullptr);
+        g_logoutBtn = CreateWindowW(L"BUTTON", L"Выйти", WS_CHILD | WS_VISIBLE, 350, 85, 90, 30, hwnd,
+                                    (HMENU)IDC_LOGOUT_BTN, nullptr, nullptr);
+        g_actCode = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                    20, 150, 220, 24, hwnd, (HMENU)IDC_ACT_CODE, nullptr, nullptr);
+        g_actBtn = CreateWindowW(L"BUTTON", L"Активировать", WS_CHILD | WS_VISIBLE, 250, 145, 120, 30, hwnd,
+                                 (HMENU)IDC_ACT_BTN, nullptr, nullptr);
+        g_scanBtn = CreateWindowW(L"BUTTON", L"Быстрое сканирование", WS_CHILD | WS_VISIBLE, 20, 210, 200, 30, hwnd,
+                                  (HMENU)IDC_SCAN_BTN, nullptr, nullptr);
+        SetTimer(hwnd, kPollTimerId, 5000, nullptr);
+        RefreshStateFromService(false);
         return 0;
 
     case WM_TRAYICON:
@@ -196,15 +318,62 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             StopServiceFromUi();
         } else if (id == ID_TRAY_OPEN) {
             ShowMainWindow();
+        } else if (id == IDC_LOGIN_BTN) {
+            const std::wstring user = GetCtrlText(g_loginUser);
+            const std::wstring pass = GetCtrlText(g_loginPass);
+            const int rc = ZsoRpcLogin(user, pass);
+            if (rc != ZSO_RPC_OK) {
+                MessageBoxW(hwnd, L"Ошибка входа. Проверьте логин/пароль.", L"Аутентификация", MB_ICONERROR);
+                g_authed = false;
+                g_hasLicense = false;
+                SetUiState();
+            } else {
+                RefreshStateFromService(true);
+            }
+        } else if (id == IDC_LOGOUT_BTN) {
+            ZsoRpcLogout();
+            g_authed = false;
+            g_hasLicense = false;
+            g_username.clear();
+            g_exp = 0;
+            SetUiState();
+        } else if (id == IDC_ACT_BTN) {
+            const std::wstring code = GetCtrlText(g_actCode);
+            bool hasLicense = false;
+            long long exp = 0;
+            const int rc = ZsoRpcActivate(code, &hasLicense, &exp);
+            if (rc != ZSO_RPC_OK) {
+                MessageBoxW(hwnd, L"Ошибка активации. Проверьте код.", L"Активация", MB_ICONERROR);
+                g_hasLicense = false;
+                SetUiState();
+            } else {
+                g_hasLicense = hasLicense;
+                g_exp = exp;
+                SetUiState();
+            }
+        } else if (id == IDC_SCAN_BTN) {
+            bool available = false;
+            const int rc = ZsoRpcGetAntivirusAvailability(&available);
+            if (rc != ZSO_RPC_OK || !available) {
+                MessageBoxW(hwnd, L"Нет активной лицензии. Действие запрещено.", L"Антивирус", MB_ICONWARNING);
+            } else {
+                MessageBoxW(hwnd, L"Сканирование запущено.", L"Антивирус", MB_OK);
+            }
         }
         return 0;
     }
+    case WM_TIMER:
+        if (wParam == kPollTimerId) {
+            RefreshStateFromService(false);
+        }
+        return 0;
 
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
         return 0;
 
     case WM_DESTROY:
+        KillTimer(hwnd, kPollTimerId);
         PostQuitMessage(0);
         return 0;
 

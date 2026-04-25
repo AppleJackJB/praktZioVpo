@@ -6,4 +6,11 @@
 interface ZsoTrayStop
 {
     void TrayRpcStop();
+    int TrayRpcGetCurrentUser([out] int* isAuthenticated, [out, string] wchar_t** username);
+    int TrayRpcLogin([in, string] wchar_t* username, [in, string] wchar_t* password);
+    int TrayRpcLogout();
+    int TrayRpcGetLicenseStatus([out] int* hasLicense, [out] hyper* expiresUnixSeconds);
+    int TrayRpcActivate([in, string] wchar_t* activationCode, [out] int* hasLicense,
+                        [out] hyper* expiresUnixSeconds);
+    int TrayRpcGetAntivirusAvailability([out] int* isAvailable);
 }
