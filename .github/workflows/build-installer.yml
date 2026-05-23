@@ -1,0 +1,58 @@
+name: Build installer
+
+on:
+  push:
+    branches: [installer, master, main]
+  pull_request:
+    branches: [installer, master, main]
+  workflow_dispatch:
+
+jobs:
+  build_installer_win32:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Win32 Release
+        run: msbuild TrayWin32.sln /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 /v:m
+
+      - name: Download VC++ redist
+        shell: pwsh
+        run: ./installer/scripts/download-redist.ps1
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://files.jrsoftware.org/is/6/innosetup-6.3.3.exe'
+          $installer = "$env:TEMP\innosetup-installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found' }
+
+      - name: Build setup.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path 'bin\Win32\Release\TrayWin32.exe')) { throw 'Win32 build missing' }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "/DBuildDir=$PWD\bin\Win32\Release" "installer\ZsoTraySetup.iss"
+
+      - name: Upload ZsoTraySetup
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZsoTraySetup-win32
+          path: installer/output/*.exe
+          if-no-files-found: error
+
+      - name: Upload Win32 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrayWin32-Win32-Release
+          path: |
+            bin/Win32/Release/TrayWin32.exe
+            bin/Win32/Release/TrayWin32Svc.exe
