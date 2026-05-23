@@ -1,7 +1,8 @@
 stages:
   - build
+  - package
 
-build:win32:
+build_win32:
   stage: build
   tags:
     - saas-windows-medium-amd64
@@ -18,7 +19,7 @@ build:win32:
       - bin/Win32/Release/TrayWin32Svc.exe
     expire_in: 1 week
 
-build:x64:
+build_x64:
   stage: build
   tags:
     - saas-windows-medium-amd64
@@ -34,3 +35,30 @@ build:x64:
       - bin/x64/Release/TrayWin32.exe
       - bin/x64/Release/TrayWin32Svc.exe
     expire_in: 1 week
+
+package_installer_win32:
+  stage: package
+  tags:
+    - saas-windows-medium-amd64
+  needs:
+    - job: build_win32
+      artifacts: true
+  script:
+    - |
+      $ErrorActionPreference = 'Stop'
+      if (-not (Test-Path "bin\Win32\Release\TrayWin32.exe")) { throw "Нет сборки Win32" }
+      & installer\scripts\download-redist.ps1
+      $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+      if (-not (Test-Path $iscc)) {
+        $innosetupUrl = "https://files.jrsoftware.org/is/6/innosetup-6.3.3.exe"
+        $innosetupInstaller = "$env:TEMP\innosetup-installer.exe"
+        Invoke-WebRequest -Uri $innosetupUrl -OutFile $innosetupInstaller -UseBasicParsing
+        Start-Process -FilePath $innosetupInstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" -Wait
+        if (-not (Test-Path $iscc)) { throw "ISCC.exe не найден" }
+      }
+      & $iscc "/DBuildDir=$PWD\bin\Win32\Release" "installer\ZsoTraySetup.iss"
+  artifacts:
+    name: ZsoTraySetup-win32
+    paths:
+      - installer/output/*.exe
+    expire_in: 4 weeks

@@ -25,3 +25,6 @@ x86/
 *.pch
 *.res
 *.aps
+
+installer/redist/vc_redist.x86.exe
+installer/output/

@@ -542,7 +542,23 @@ static DWORD WINAPI RpcWorker(LPVOID) {
     return 0;
 }
 
+static void RequestServiceStop() {
+    if (g_bgStop) {
+        SetEvent(g_bgStop);
+    }
+    RpcMgmtStopServerListening(nullptr);
+}
+
 static DWORD WINAPI ServiceHandlerEx(DWORD ctrl, DWORD evType, LPVOID data, LPVOID) {
+    if (ctrl == SERVICE_CONTROL_STOP) {
+        if (g_ssh) {
+            g_ss.dwCurrentState = SERVICE_STOP_PENDING;
+            g_ss.dwControlsAccepted = 0;
+            SetServiceStatus(g_ssh, &g_ss);
+        }
+        RequestServiceStop();
+        return NO_ERROR;
+    }
     if (ctrl == SERVICE_CONTROL_SESSIONCHANGE && data) {
         auto* sn = static_cast<WTSSESSION_NOTIFICATION*>(data);
         if (evType == WTS_SESSION_LOGON && sn->cbSize == sizeof(WTSSESSION_NOTIFICATION) &&
@@ -569,7 +585,7 @@ static void WINAPI ServiceMainProc(DWORD, LPWSTR*) {
 
     g_ss.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_ss.dwCurrentState = SERVICE_START_PENDING;
-    g_ss.dwControlsAccepted = SERVICE_ACCEPT_SESSIONCHANGE;
+    g_ss.dwControlsAccepted = SERVICE_ACCEPT_SESSIONCHANGE | SERVICE_ACCEPT_STOP;
     SetServiceStatus(g_ssh, &g_ss);
 
     HANDLE hThread = CreateThread(nullptr, 0, RpcWorker, nullptr, 0, nullptr);
@@ -590,6 +606,7 @@ static void WINAPI ServiceMainProc(DWORD, LPWSTR*) {
     LaunchForExistingSessions();
 
     g_ss.dwCurrentState = SERVICE_RUNNING;
+    g_ss.dwControlsAccepted = SERVICE_ACCEPT_SESSIONCHANGE | SERVICE_ACCEPT_STOP;
     SetServiceStatus(g_ssh, &g_ss);
 
     WaitForSingleObject(g_workerDone, INFINITE);
